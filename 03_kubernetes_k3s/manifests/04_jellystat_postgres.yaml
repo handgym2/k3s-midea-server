@@ -1,0 +1,222 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: jellystat-db-pvc
+  namespace: internal
+  labels:
+    app: jellystat-db
+    zone: internal
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: jellystat-backup-pvc
+  namespace: internal
+  labels:
+    app: jellystat
+    zone: internal
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jellystat-db
+  namespace: internal
+  labels:
+    app: jellystat-db
+    tier: database
+    zone: internal
+    security-tier: private-isolated
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: jellystat-db
+  template:
+    metadata:
+      labels:
+        app: jellystat-db
+        tier: database
+        zone: internal
+        security-tier: private-isolated
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: postgres
+          image: postgres:15-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 5432
+              name: postgres
+          env:
+            - name: POSTGRES_DB
+              value: jellystat
+            - name: POSTGRES_USER
+              value: postgres
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: jellystat-secret
+                  key: POSTGRES_PASSWORD
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: db-data
+              mountPath: /var/lib/postgresql/data
+          readinessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - postgres
+                - -d
+                - jellystat
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - postgres
+                - -d
+                - jellystat
+            initialDelaySeconds: 30
+            periodSeconds: 20
+      volumes:
+        - name: db-data
+          persistentVolumeClaim:
+            claimName: jellystat-db-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jellystat-db
+  namespace: internal
+  labels:
+    app: jellystat-db
+    tier: database
+    zone: internal
+spec:
+  type: ClusterIP
+  selector:
+    app: jellystat-db
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jellystat
+  namespace: internal
+  labels:
+    app: jellystat
+    tier: api
+    zone: internal
+    security-tier: private-isolated
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: jellystat
+  template:
+    metadata:
+      labels:
+        app: jellystat
+        tier: api
+        zone: internal
+        security-tier: private-isolated
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: jellystat
+          image: cyfershepard/jellystat:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 3000
+              name: http
+          env:
+            - name: TZ
+              value: Asia/Seoul
+            - name: POSTGRES_USER
+              value: postgres
+            - name: POSTGRES_DB
+              value: jellystat
+            - name: POSTGRES_IP
+              value: jellystat-db
+            - name: POSTGRES_PORT
+              value: "5432"
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: jellystat-secret
+                  key: POSTGRES_PASSWORD
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: jellystat-secret
+                  key: JWT_SECRET
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: backup-data
+              mountPath: /app/backend/backup-data
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 3000
+            initialDelaySeconds: 15
+            periodSeconds: 10
+      volumes:
+        - name: backup-data
+          persistentVolumeClaim:
+            claimName: jellystat-backup-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jellystat-api
+  namespace: internal
+  labels:
+    app: jellystat
+    tier: api
+    zone: internal
+spec:
+  type: ClusterIP
+  selector:
+    app: jellystat
+  ports:
+    - name: http
+      port: 3000
+      targetPort: 3000

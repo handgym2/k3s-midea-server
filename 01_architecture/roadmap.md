@@ -121,7 +121,7 @@ flowchart LR
 - [x] `Traefik` 인그레스 컨트롤러 구동 및 외부 포트(`80`, `443`) 리스닝 검증 (`TcpTestSucceeded : True`)
 - [x] 네임스페이스 `dmz`, `internal` 선언적 YAML 배포 및 보안 티어 라벨(`zone=dmz`, `zone=internal`) 적용 확인
 - [ ] `kubeconfig` 내 PC 복사 및 SSH 터널(`-L 6443:localhost:6443`) 연동 (선택)
-- [ ] Helm 설치
+- [x] Helm 설치 (`v3.22.1`, ARM64) + `prometheus-community` 저장소 등록
 
 ### Phase 5: pCloud 연동 (호스트 — 완료)
 - [x] `rclone` ARM64 설치 후 `rclone config`로 pCloud 연결 (헤드리스 OAuth2 토큰 발급)
@@ -138,10 +138,10 @@ flowchart LR
 - [ ] `cert-manager` + Let's Encrypt로 HTTPS 적용 및 Traefik Ingress 설정
 - [ ] 외부 망(LTE)에서 접속 테스트 및 CrowdSec/fail2ban 적용
 
-### Phase 8: 내부 서비스 및 모니터링 (`internal`)
-- [ ] `Jellystat` (API) + `PostgreSQL` (DB) Pod 배포 (시청 통계 연동 및 Choke 방화벽 격리 검증 대상)
-- [ ] `kube-prometheus-stack` 배포 (보존 기간 7일, 메모리 limit 설정)
-- [ ] Grafana는 `kubectl port-forward`로만 접근
+### Phase 8: 내부 서비스 및 모니터링 (`internal` — 완료)
+- [x] `Jellystat` (API, `3000/TCP`) + `PostgreSQL` (DB, `5432/TCP`) Pod 배포 (`03_kubernetes_k3s/manifests/04_jellystat_postgres.yaml`, `ClusterIP` 전용, `automountServiceAccountToken: false`, `local-path` PVC 바인딩 및 `dmz` Jellyfin 내부 DNS 연동 확인)
+- [x] `kube-prometheus-stack` 배포 (`06_monitoring_grafana/values-prometheus.yaml`, 보존 기간 `7d` / `5GB`, k3s 단일 노드 컨트롤플레인 스크랩 비활성화로 11개 활성 타깃 모두 `UP` 확인, Grafana `512Mi` 튜닝으로 OOM 재시작 0회 안정화)
+- [x] Grafana·Jellystat 외부 노출(`Ingress`) 없이 `kubectl port-forward`로만 접근 구성 (전체 노드 메모리 `31%`, CPU `7%`)
 
 ### Phase 9: Choke Firewall (`NetworkPolicy`)
 - [ ] `dmz`, `internal`에 `default-deny` (Ingress 및 Egress) 적용

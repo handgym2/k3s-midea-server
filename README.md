@@ -277,6 +277,61 @@ sudo kubectl exec -n dmz deployment/jellyfin -- ls -la /var/run/secrets/kubernet
 
 ---
 
+### 4.9 Phase 7: DuckDNS 도메인 + `cert-manager` Let's Encrypt HTTPS + `fail2ban` 로그인 보호
+
+1. **무료 도메인 및 공인 TLS 인증서(`https://garlicsauce.duckdns.org`) 적용**:
+   * **DuckDNS**(`garlicsauce.duckdns.org`) A 레코드를 OCI 서버 공인 IP에 연결하고, K3s 클러스터에 `cert-manager`를 설치했습니다.
+   * Let's Encrypt `ClusterIssuer`(`letsencrypt-prod`, `HTTP-01` 챌린지, [03_cluster_issuer.yaml](./03_kubernetes_k3s/manifests/03_cluster_issuer.yaml))와 [02_jellyfin.yaml](./03_kubernetes_k3s/manifests/02_jellyfin.yaml)의 `jellyfin-ingress` TLS 설정을 연동해 무료 공인 인증서(`jellyfin-tls`, `READY=True`)를 자동 발급·갱신하도록 구성했습니다.
+2. **로그인 보호 (`fail2ban` + `KnownProxies`)**:
+   * `fail2ban`을 설치해 **`sshd`(22번 포트)** 및 **`jellyfin` 웹 로그인**(`Authentication request ... has been denied`) 실패를 5회/10분 임계치로 감시하고, 초과 시 1시간 동안 자동 차단(`Ban`)하도록 설정했습니다.
+   * Traefik 리버스 프록시 뒤에 있는 Jellyfin이 프록시 파드 IP(`10.42.x.x`) 대신 **실제 외부 공격자 IP**를 로그에 기록하도록 `network.xml`의 `<KnownProxies>`에 K3s CIDR(`10.42.0.0/16`, `10.43.0.0/16`)을 등록했습니다.
+
+```bash
+# cert-manager 인증서 및 fail2ban 상태 확인
+sudo kubectl get clusterissuer,certificate,ingress -n dmz
+sudo fail2ban-client status sshd
+sudo fail2ban-client status jellyfin
+```
+
+---
+
+### 4.10 Phase 8: 내부 서비스(`Jellystat` + `PostgreSQL`) 및 모니터링(`Prometheus` + `Grafana`) 구축
+
+외부 공개 구역(`dmz`)과 분리된 내부 격리 구역(`internal`)에 시청 통계 수집 스택과 클러스터 관측 스택을 배포했습니다. 모든 서비스는 `Ingress` 없이 `ClusterIP`로만 노출되어 외부 인터넷에서의 직접 접근을 차단합니다.
+
+1. **`PostgreSQL` + `Jellystat` 시청 통계 API 배포 ([04_jellystat_postgres.yaml](./03_kubernetes_k3s/manifests/04_jellystat_postgres.yaml))**
+   * `postgres:15-alpine` (`ClusterIP 5432/TCP`, `5Gi` `local-path` PVC)과 `cyfershepard/jellystat:latest` (`ClusterIP 3000/TCP`, `2Gi` `local-path` PVC)를 ARM64(`aarch64`) 환경에 배포하고, `automountServiceAccountToken: false` 및 Kubernetes `Secret`(`jellystat-secret`, Git 제외)을 적용했습니다.
+   * Jellystat Pod 내부에서 클러스터 내부 DNS(`http://jellyfin-service.dmz.svc.cluster.local:8096/System/Info/Public`)를 통해 `dmz`의 Jellyfin과 정상 통신함을 검증했습니다.
+
+2. **`kube-prometheus-stack` 경량 모니터링 구축 ([values-prometheus.yaml](./06_monitoring_grafana/values-prometheus.yaml))**
+   * **Helm v3.22.1**로 `prometheus-community/kube-prometheus-stack`을 배포하면서, Always Free 12GB 메모리·디스크 환경에 맞춰 보존 기간을 `retention: 7d` / `retentionSize: 5GB`(`10Gi` PVC)로 제한하고, Grafana는 `Ingress` 비활성화(`ingress.enabled: false`) 및 `ClusterIP` 전용으로 구성해 SSH 터널 + `kubectl port-forward`로만 접근하도록 격리했습니다.
+   * **Dashboard-as-Code (`ConfigMap` 자동 프로비저닝, [dashboard-media-server.yaml](./06_monitoring_grafana/dashboard-media-server.yaml))**: `grafana_dashboard: "1"` 라벨을 가진 ConfigMap으로 커스텀 대시보드(`OCI Media Server Overview`, 10개 패널 — 노드 CPU/메모리/디스크, Jellyfin 스트리밍 대역폭 및 Direct Play CPU 판별, `dmz`/`internal` Pod 메모리·재시작 횟수, `rclone` 캐시 디스크 I/O, PVC 사용률)를 선언해 `grafana-sc-dashboard` 사이드카가 자동 로드하도록 구성했습니다.
+
+* **Phase 8 트러블슈팅 및 튜닝 기록**
+  1. **PostgreSQL `local-path` 초기화 경로 분리**: `local-path` 볼륨 루트 디렉토리 충돌을 예방하기 위해 `PGDATA=/var/lib/postgresql/data/pgdata` 서브디렉토리를 지정해 안정적으로 초기화했습니다.
+  2. **k3s 단일 노드 Prometheus 타깃 정리**: k3s 단일 바이너리 구조상 별도 포트로 노출되지 않는 `kubeControllerManager`, `kubeScheduler`, `kubeProxy`, `kubeEtcd` 스크랩을 비활성화(`enabled: false`)하여 허위 `Down` 경고를 제거하고 **활성 타깃 11개 전체 `UP` (`DOWN_COUNT: 0`)**을 달성했습니다.
+  3. **Grafana `13.3.2` 초기 OOMKilled 해결**: 초기 `256Mi` 메모리 상한에서 Grafana 대시보드·인덱싱 기동 시 약 `242~255Mi`를 점유하며 `OOMKilled`(재시작 3회)이 발생해, `values-prometheus.yaml`에서 `limits.memory: 512Mi` 및 `deploymentStrategy: Recreate`로 상향 후 `helm upgrade`를 적용해 **재시작 `0`회**로 안정화했습니다.
+
+* **실측 자원 사용량 (`kubectl top nodes` / `kubectl top pod -n internal --containers`)**
+
+| 구분 | CPU 사용량 | 메모리 실사용 | 비고 |
+| :--- | :---: | :---: | :--- |
+| **전체 노드 (`k3s-main`)** | `151m` (**7%**) | `3776Mi` (**31%**) | Always Free `2 OCPU / 12GB` 대비 여유 69% |
+| `jellystat-db` (`postgres`) | `3m` | `34Mi` | Limit `512Mi`, PVC `5Gi` (`Bound`) |
+| `jellystat` (`api`) | `2m` | `69Mi` | Limit `512Mi`, PVC `2Gi` (`Bound`) |
+| `prometheus` (`+reloader`) | `12m` | `313Mi` + `9Mi` | Limit `1Gi`, PVC `10Gi` (`Bound`), `11/11 UP` |
+| `grafana` (`+sidecar x2`) | `10m` | `255Mi` + `157Mi` | Limit `512Mi`, `/api/health` `"database": "ok"` |
+
+* **Phase 8 증빙 스크린샷 (`06_monitoring_grafana/screenshots/`)**
+
+| ① `internal` Pod · Service(`ClusterIP`) · PVC(`Bound`) 검증 | ② 전체 노드·파드 실측 자원 예산 (`31%` 사용) |
+| :---: | :---: |
+| ![internal 구역 서비스 및 PVC 검증](./06_monitoring_grafana/screenshots/01_internal_pods_svc_pvc.png) | ![클러스터 자원 사용량 검증](./06_monitoring_grafana/screenshots/02_cluster_resource_budget.png) |
+
+![Grafana 노드 리소스 및 대시보드 확인](./06_monitoring_grafana/screenshots/03_grafana_node_overview.png)
+
+---
+
 ## 5. 디렉토리 구조 (Repository Structure)
 
 > ※ 보안 정책(`.gitignore`)에 따라 SSH 비밀키(`*.key`, `*.ppk`), 공개키(`*.pub`), 클라우드 인증 정보(`rclone.conf`)는 저장소에 업로드되지 않습니다.
@@ -298,7 +353,10 @@ midea server/
 │       └── 03_instance_scaleup_verified.jpg
 ├── 03_kubernetes_k3s/                # k3s 매니페스트 및 클러스터 검증 캡처
 │   ├── manifests/
-│   │   └── 01_namespaces.yaml
+│   │   ├── 01_namespaces.yaml
+│   │   ├── 02_jellyfin.yaml
+│   │   ├── 03_cluster_issuer.yaml
+│   │   └── 04_jellystat_postgres.yaml
 │   └── screenshots/
 │       ├── 01_before_k3s_port_test.png
 │       ├── 02_k3s_official_install_guide.png
@@ -307,7 +365,12 @@ midea server/
 │       ├── 05_after_k3s_port_test.png
 │       ├── 06_setup_namespaces.png
 │       ├── 07_namespaces_created.png
-│       └── 08_namespaces_labels_verified.png
+│       ├── 08_namespaces_labels_verified.png
+│       ├── 09_jellyfin_pod_running.png
+│       ├── 10_jellyfin_media_storage_verified.png
+│       ├── 11_jellyfin_streaming_library_active.png
+│       ├── 12_k3s_non_root.png
+│       └── 13_fail2ban.png
 ├── 04_storage_rclone/                # pCloud 마운트 서비스 및 VFS 캐시 가이드
 │   ├── README.md
 │   ├── rclone-pcloud.service
@@ -325,7 +388,14 @@ midea server/
 │       ├── 02_oci_ingress_port_setup.png
 │       └── 03_oci_ingress_rules_table.png
 └── 06_monitoring_grafana/            # Prometheus/Grafana 설정 및 대시보드 캡처
+    ├── dashboard-media-server.yaml
+    ├── monitoring.env.example
+    ├── open_monitoring.bat
+    ├── values-prometheus.yaml
     └── screenshots/
+        ├── 01_internal_pods_svc_pvc.png
+        ├── 02_cluster_resource_budget.png
+        └── 03_grafana_node_overview.png
 ```
 
 ---
@@ -338,8 +408,8 @@ midea server/
 - [x] **Phase 3**: Screening Firewall (OCI Security List `Ingress` 80/443 개방, `iptables -L INPUT -v` 패킷 도달 및 K3s 설치 전 포트 기준선 확인) 완료
 - [x] **Phase 4**: k3s 단일 노드 클러스터 설치 (`v1.37.2+k3s1`), `Traefik` 인그레스 구동, `80`·`443` 외부 연결(`TcpTestSucceeded: True`) 검증 및 보안 티어 라벨 기반 네임스페이스(`dmz`, `internal`) 선언적 YAML 배포 완료
 - [x] **Phase 5**: `rclone` pCloud 11TB 연동, VFS 25GB 고속 캐시 및 systemd 자동 마운트 서비스(`rclone-pcloud.service`) 완료 (`df -h` 검증)
-- [ ] **Phase 6**: Jellyfin 배포 (non-root, `hostPath` readOnly, SA 토큰 비활성화) 및 Direct Play 테스트
-- [ ] **Phase 7**: 도메인 연결, cert-manager + Let's Encrypt HTTPS 적용, 로그인 보호(fail2ban/CrowdSec)
-- [ ] **Phase 8**: `internal` 구역 `Jellystat` (시청 통계 API) + `PostgreSQL` (DB) 및 `kube-prometheus-stack` (Prometheus + Grafana) 배포
+- [x] **Phase 6**: Jellyfin 배포 (non-root, `hostPath` readOnly, SA 토큰 비활성화) 및 Direct Play 테스트
+- [x] **Phase 7**: 도메인 연결, cert-manager + Let's Encrypt HTTPS 적용, 로그인 보호(fail2ban/CrowdSec)
+- [x] **Phase 8**: `internal` 구역 `Jellystat` (시청 통계 API) + `PostgreSQL` (DB) 및 `kube-prometheus-stack` (Prometheus + Grafana) 배포 (`11/11` 타깃 `UP`, 노드 메모리 `31%`)
 - [ ] **Phase 9**: Choke Firewall (`NetworkPolicy` default-deny + 최소 허용 규칙) 적용
 - [ ] **Phase 10**: DMZ Pod 내부에서 `nmap` 모의 침투 스캔 및 차단 결과 증빙 보고서 작성

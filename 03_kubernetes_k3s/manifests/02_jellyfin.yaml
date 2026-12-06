@@ -103,10 +103,17 @@ metadata:
   name: jellyfin-ingress
   namespace: dmz
   annotations:
-    traefik.ingress.kubernetes.io/router.entrypoints: web
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    traefik.ingress.kubernetes.io/router.entrypoints: web,websecure
 spec:
+  ingressClassName: traefik
+  tls:
+  - hosts:
+    - garlicsauce.duckdns.org
+    secretName: jellyfin-tls
   rules:
-  - http:
+  - host: garlicsauce.duckdns.org
+    http:
       paths:
       - path: /
         pathType: Prefix
